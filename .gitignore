@@ -1,0 +1,8 @@
+# Machine-local overrides and runtime scratch
+pstack-models.local.md
+.local/
+*.bak
+*.tmp
+.DS_Store
+__pycache__/
+*.pyc

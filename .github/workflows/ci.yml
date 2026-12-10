@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax checks
+        run: |
+          python3 -m py_compile bin/pstack-t3-sync
+          bash -n hooks/claude-session-start.sh
+          test -x bin/pstack-t3-sync
+          test -x hooks/claude-session-start.sh
+      - name: Hook gating self-test
+        run: |
+          out_outside="$(env -i PATH="$PATH" HOME="$HOME" ./hooks/claude-session-start.sh)"
+          test -z "$out_outside"
+          out_inside="$(env -i PATH="$PATH" HOME="$HOME" T3CODE_THREAD_ID=ci-probe ./hooks/claude-session-start.sh)"
+          python3 -c '
+          import json, pathlib, sys
+          data = json.loads(sys.argv[1])
+          hso = data["hookSpecificOutput"]
+          assert hso["hookEventName"] == "SessionStart"
+          assert hso["additionalContext"] == pathlib.Path("stub.md").read_text(encoding="utf-8")
+          ' "$out_inside"
+      - name: Privacy and legacy-reference scan
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, sys
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          patterns = [
+              ("macOS home path", re.compile(r"/Users/[A-Za-z0-9._-]+")),
+              ("Linux home path", re.compile(r"/home/[A-Za-z0-9._-]+")),
+              ("private key", re.compile(r"BEGIN [A-Z0-9 ]*PRIVATE KEY")),
+              ("GitHub token", re.compile(r"\bgh[opsu]_[A-Za-z0-9]{20,}\b")),
+              ("API key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b")),
+          ]
+          errors = []
+          for rel in files:
+              if rel in ("bin/pstack-t3-sync", ".github/workflows/ci.yml"):
+                  continue
+              text = pathlib.Path(rel).read_text(encoding="utf-8", errors="ignore")
+              for label, rx in patterns:
+                  if rx.search(text):
+                      errors.append(f"{rel}: matched {label}")
+              if rel in ("stub.md", "adapter.md", "pstack-models.md", "hooks/claude-session-start.sh"):
+                  if "plugins/cache" in text:
+                      errors.append(f"{rel}: references plugins/cache")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Privacy scan clean across {len(files)} tracked files.")
+          PY

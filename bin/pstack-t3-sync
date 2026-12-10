@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+"""Idempotent sync and doctor CLI for pstack-t3 across T3 Code providers."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+MANAGED_START = "<!-- pstack-t3:start -->"
+MANAGED_END = "<!-- pstack-t3:end -->"
+REQUIRED_MODEL_ROLES = (
+    "feature, refactoring",
+    "bug-fix",
+    "perf-issue",
+    "hillclimb",
+    "judgment and prose",
+    "arena runners",
+    "arena cross-judge pool",
+    "swarm workers",
+    "interrogate reviewers",
+)
+
+
+@dataclass(frozen=True)
+class Paths:
+    home: Path
+    repo: Path
+    stub: Path
+    adapter: Path
+    models: Path
+    models_local: Path
+    claude_hook: Path
+    cli_bin: Path
+    agents_skills: Path
+    skill_lock: Path
+    t3_settings: Path
+    t3_antigravity_root: Path
+    local_bin_link: Path
+
+    @classmethod
+    def resolve(cls) -> "Paths":
+        home = Path.home()
+        repo = Path(__file__).resolve().parent.parent
+        return cls(
+            home=home,
+            repo=repo,
+            stub=repo / "stub.md",
+            adapter=repo / "adapter.md",
+            models=repo / "pstack-models.md",
+            models_local=repo / "pstack-models.local.md",
+            claude_hook=repo / "hooks" / "claude-session-start.sh",
+            cli_bin=repo / "bin" / "pstack-t3-sync",
+            agents_skills=home / ".agents" / "skills",
+            skill_lock=home / ".agents" / ".skill-lock.json",
+            t3_settings=home / ".t3" / "userdata" / "settings.json",
+            t3_antigravity_root=home / ".t3" / "userdata" / "providers" / "antigravity",
+            local_bin_link=home / ".local" / "bin" / "pstack-t3-sync",
+        )
+
+
+@dataclass(frozen=True)
+class ProviderTarget:
+    instance_id: str
+    driver: str
+    home_dir: Path
+    is_default_home: bool
+
+
+@dataclass
+class Report:
+    changes: list[str] = field(default_factory=list)
+    ok: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def expand_path(raw: str, default: Path) -> Path:
+    if not raw or not raw.strip():
+        return default
+    return Path(os.path.expanduser(raw.strip()))
+
+
+def discover_providers(paths: Paths) -> list[ProviderTarget]:
+    """Read enabled provider instances from T3 Code settings.json."""
+    targets: list[ProviderTarget] = []
+    if not paths.t3_settings.is_file():
+        return targets
+
+    data = json.loads(paths.t3_settings.read_text(encoding="utf-8"))
+    instances: dict[str, Any] = data.get("providerInstances") or {}
+
+    for instance_id, cfg in sorted(instances.items()):
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            continue
+        driver = str(cfg.get("driver") or "")
+        inner = cfg.get("config") or {}
+        if driver == "claudeAgent":
+            default_home = paths.home / ".claude"
+            resolved = expand_path(str(inner.get("homePath") or ""), default_home)
+            targets.append(
+                ProviderTarget(
+                    instance_id=instance_id,
+                    driver=driver,
+                    home_dir=resolved,
+                    is_default_home=(resolved.resolve() == default_home.resolve()),
+                )
+            )
+        elif driver == "codex":
+            default_home = paths.home / ".codex"
+            resolved = expand_path(str(inner.get("homePath") or ""), default_home)
+            targets.append(
+                ProviderTarget(
+                    instance_id=instance_id,
+                    driver=driver,
+                    home_dir=resolved,
+                    is_default_home=(resolved.resolve() == default_home.resolve()),
+                )
+            )
+        elif driver == "opencode":
+            resolved = paths.home / ".config" / "opencode"
+            targets.append(
+                ProviderTarget(
+                    instance_id=instance_id,
+                    driver=driver,
+                    home_dir=resolved,
+                    is_default_home=True,
+                )
+            )
+        elif driver == "antigravity":
+            if paths.t3_antigravity_root.is_dir():
+                config_dirs = sorted(
+                    p / "config"
+                    for p in paths.t3_antigravity_root.iterdir()
+                    if p.is_dir() and (p / "config").is_dir()
+                )
+                for cfg_dir in config_dirs:
+                    targets.append(
+                        ProviderTarget(
+                            instance_id=instance_id,
+                            driver=driver,
+                            home_dir=cfg_dir,
+                            is_default_home=False,
+                        )
+                    )
+    return targets
+
+
+def atomic_write_text(path: Path, content: str, default_mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = default_mode
+    if path.exists() and not path.is_symlink():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_symlink(link_path: Path, target: Path) -> bool:
+    """Ensure link_path is a symlink pointing to target. Returns True if changed."""
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    target_str = str(target)
+    if link_path.is_symlink() and os.readlink(link_path) == target_str:
+        return False
+    if link_path.exists() and not link_path.is_symlink():
+        raise RuntimeError(f"Refusing to overwrite regular file/dir with symlink: {link_path}")
+    tmp = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
+    try:
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        os.symlink(target_str, tmp)
+        os.replace(tmp, link_path)
+    except Exception:
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        raise
+    return True
+
+
+def is_same_file_target(link_path: Path, target: Path) -> bool:
+    if not link_path.is_symlink():
+        return False
+    try:
+        return link_path.resolve(strict=True) == target.resolve(strict=True)
+    except OSError:
+        return False
+
+
+def claude_hook_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    session_start = hooks.get("SessionStart")
+    if not isinstance(session_start, list):
+        return []
+    return session_start
+
+
+def count_matching_claude_hooks(data: dict[str, Any], hook_cmd: str) -> int:
+    count = 0
+    for group in claude_hook_entries(data):
+        if not isinstance(group, dict):
+            continue
+        inner = group.get("hooks")
+        if not isinstance(inner, list):
+            continue
+        for item in inner:
+            if isinstance(item, dict) and item.get("command") == hook_cmd:
+                count += 1
+    return count
+
+
+def sync_claude_instance(paths: Paths, target: ProviderTarget, report: Report, dry_run: bool) -> None:
+    settings_path = target.home_dir / "settings.json"
+    hook_cmd = str(paths.claude_hook)
+
+    if settings_path.is_file():
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    else:
+        data = {}
+
+    matches = count_matching_claude_hooks(data, hook_cmd)
+    if matches == 1:
+        report.ok.append(f"{target.instance_id}: SessionStart hook already synced in {settings_path}")
+    else:
+        hooks = data.setdefault("hooks", {})
+        session_start = hooks.setdefault("SessionStart", [])
+        cleaned: list[Any] = []
+        for group in session_start:
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                kept = [h for h in group["hooks"] if not (isinstance(h, dict) and h.get("command") == hook_cmd)]
+                if kept:
+                    new_group = dict(group)
+                    new_group["hooks"] = kept
+                    cleaned.append(new_group)
+            else:
+                cleaned.append(group)
+        cleaned.append({"hooks": [{"type": "command", "command": hook_cmd}]})
+        hooks["SessionStart"] = cleaned
+        if not dry_run:
+            atomic_write_text(settings_path, json.dumps(data, indent=2) + "\n", default_mode=0o600)
+        report.changes.append(f"{target.instance_id}: configured SessionStart hook in {settings_path}")
+
+    # Custom CLAUDE_CONFIG_DIR instances do not see ~/.agents/skills/ or ~/.claude/skills/.
+    if not target.is_default_home and paths.agents_skills.is_dir():
+        skills_dir = target.home_dir / "skills"
+        desired: dict[str, Path] = {}
+        for entry in sorted(paths.agents_skills.iterdir()):
+            if entry.is_dir() and (entry / "SKILL.md").is_file():
+                desired[entry.name] = entry
+
+        added = 0
+        pruned = 0
+        if not dry_run:
+            skills_dir.mkdir(parents=True, exist_ok=True)
+
+        if skills_dir.is_dir():
+            for existing in sorted(skills_dir.iterdir()):
+                if existing.is_symlink():
+                    raw_dest = os.readlink(existing)
+                    try:
+                        resolved_parent = Path(raw_dest).resolve().parent
+                    except OSError:
+                        resolved_parent = Path(raw_dest).parent
+                    points_into_agents = (
+                        str(paths.agents_skills) in raw_dest
+                        or resolved_parent == paths.agents_skills.resolve()
+                    )
+                    if points_into_agents and existing.name not in desired:
+                        if not dry_run:
+                            existing.unlink()
+                        pruned += 1
+
+        for name, src in desired.items():
+            dst = skills_dir / name
+            if dst.exists() and not dst.is_symlink():
+                report.warnings.append(f"{target.instance_id}: skipping non-symlink skill {dst}")
+                continue
+            if not is_same_file_target(dst, src):
+                if not dry_run:
+                    atomic_symlink(dst, src)
+                added += 1
+
+        if added or pruned:
+            report.changes.append(
+                f"{target.instance_id}: mirrored skills in {skills_dir} (+{added} linked, -{pruned} pruned)"
+            )
+        else:
+            report.ok.append(f"{target.instance_id}: {len(desired)} skill symlinks synced in {skills_dir}")
+
+
+def sync_codex_instance(paths: Paths, target: ProviderTarget, report: Report, dry_run: bool) -> None:
+    agents_md = target.home_dir / "AGENTS.md"
+    stub_text = paths.stub.read_text(encoding="utf-8").strip()
+    managed_block = f"{MANAGED_START}\n{stub_text}\n{MANAGED_END}\n"
+
+    if is_same_file_target(agents_md, paths.stub):
+        report.ok.append(f"{target.instance_id}: {agents_md} symlink already synced")
+        return
+
+    if agents_md.is_symlink() or not agents_md.exists() or agents_md.stat().st_size == 0:
+        if not dry_run:
+            if agents_md.exists() and not agents_md.is_symlink():
+                agents_md.unlink()
+            atomic_symlink(agents_md, paths.stub)
+        report.changes.append(f"{target.instance_id}: symlinked {agents_md} -> {paths.stub}")
+        return
+
+    existing = agents_md.read_text(encoding="utf-8")
+    pattern = re.compile(
+        re.escape(MANAGED_START) + r".*?" + re.escape(MANAGED_END) + r"\n?",
+        re.DOTALL,
+    )
+    if pattern.search(existing):
+        updated = pattern.sub(managed_block, existing, count=1)
+    else:
+        sep = "\n\n" if existing and not existing.endswith("\n\n") else ""
+        updated = existing + sep + managed_block
+
+    if updated == existing:
+        report.ok.append(f"{target.instance_id}: managed block already synced in {agents_md}")
+    else:
+        if not dry_run:
+            atomic_write_text(agents_md, updated)
+        report.changes.append(f"{target.instance_id}: updated managed block in {agents_md}")
+
+
+def sync_opencode_instance(
+    paths: Paths, target: ProviderTarget, report: Report, dry_run: bool, fix_opencode_config: bool
+) -> None:
+    rule_link = target.home_dir / "rules" / "pstack-t3.md"
+    if is_same_file_target(rule_link, paths.stub):
+        report.ok.append(f"{target.instance_id}: {rule_link} symlink already synced")
+    else:
+        if not dry_run:
+            atomic_symlink(rule_link, paths.stub)
+        report.changes.append(f"{target.instance_id}: symlinked {rule_link} -> {paths.stub}")
+
+    oc_json = target.home_dir / "opencode.json"
+    rules_glob = str(target.home_dir / "rules" / "*.md")
+    if oc_json.is_file():
+        data = json.loads(oc_json.read_text(encoding="utf-8"))
+        instructions = data.get("instructions") or []
+        has_glob = any(
+            isinstance(item, str)
+            and (
+                item == rules_glob
+                or item.endswith("/rules/*.md")
+                or item == "rules/*.md"
+                or item == str(rule_link)
+            )
+            for item in instructions
+        )
+        if has_glob:
+            report.ok.append(f"{target.instance_id}: instructions glob verified in {oc_json}")
+        elif fix_opencode_config:
+            instructions = list(instructions)
+            instructions.append(rules_glob)
+            data["instructions"] = instructions
+            if not dry_run:
+                atomic_write_text(oc_json, json.dumps(data, indent=2) + "\n", default_mode=0o600)
+            report.changes.append(f"{target.instance_id}: added {rules_glob} to {oc_json}")
+        else:
+            report.warnings.append(
+                f"{target.instance_id}: {oc_json} does not include {rules_glob} in instructions (re-run with --fix-opencode-config)"
+            )
+
+
+def sync_antigravity_instance(paths: Paths, target: ProviderTarget, report: Report, dry_run: bool) -> None:
+    gemini_md = target.home_dir / "GEMINI.md"
+    if is_same_file_target(gemini_md, paths.stub):
+        report.ok.append(f"{target.instance_id}: {gemini_md} symlink already synced")
+    else:
+        if not dry_run:
+            atomic_symlink(gemini_md, paths.stub)
+        report.changes.append(f"{target.instance_id}: symlinked {gemini_md} -> {paths.stub}")
+
+
+def run_sync(paths: Paths, dry_run: bool, fix_opencode_config: bool) -> int:
+    report = Report()
+    if not paths.claude_hook.is_file():
+        report.errors.append(f"Missing hook script: {paths.claude_hook}")
+    elif not os.access(paths.claude_hook, os.X_OK):
+        if not dry_run:
+            os.chmod(paths.claude_hook, stat.S_IMODE(paths.claude_hook.stat().st_mode) | 0o111)
+        report.changes.append(f"Marked executable: {paths.claude_hook}")
+
+    targets = discover_providers(paths)
+    if not targets:
+        report.errors.append(f"No enabled T3 Code providers discovered in {paths.t3_settings}")
+
+    for target in targets:
+        if target.driver == "claudeAgent":
+            sync_claude_instance(paths, target, report, dry_run)
+        elif target.driver == "codex":
+            sync_codex_instance(paths, target, report, dry_run)
+        elif target.driver == "opencode":
+            sync_opencode_instance(paths, target, report, dry_run, fix_opencode_config)
+        elif target.driver == "antigravity":
+            sync_antigravity_instance(paths, target, report, dry_run)
+
+    if paths.local_bin_link.parent.is_dir():
+        if is_same_file_target(paths.local_bin_link, paths.cli_bin):
+            report.ok.append(f"cli: {paths.local_bin_link} symlink already synced")
+        else:
+            if not dry_run:
+                atomic_symlink(paths.local_bin_link, paths.cli_bin)
+            report.changes.append(f"cli: symlinked {paths.local_bin_link} -> {paths.cli_bin}")
+
+    prefix = "[dry-run] " if dry_run else ""
+    for line in report.changes:
+        print(f"{prefix}CHANGE  {line}")
+    for line in report.ok:
+        print(f"{prefix}OK      {line}")
+    for line in report.warnings:
+        print(f"{prefix}WARN    {line}")
+    for line in report.errors:
+        print(f"{prefix}ERROR   {line}", file=sys.stderr)
+    return 1 if report.errors else 0
+
+
+def check_privacy(paths: Paths, report: Report, extra_forbid: list[str] | None = None) -> None:
+    """Scan git-tracked files for local absolute paths or leaked secrets."""
+    proc = subprocess.run(
+        ["git", "-C", str(paths.repo), "ls-files"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        report.warnings.append("privacy: repository is not a git repo yet; scanning canonical files")
+        files = [
+            "stub.md",
+            "adapter.md",
+            "pstack-models.md",
+            "hooks/claude-session-start.sh",
+            "bin/pstack-t3-sync",
+            "README.md",
+            "SECURITY.md",
+        ]
+    else:
+        files = [f for f in proc.stdout.splitlines() if f.strip()]
+
+    patterns: list[tuple[str, re.Pattern[str]]] = [
+        ("local macOS home path", re.compile(r"/Users/[A-Za-z0-9._-]+")),
+        ("local Linux home path", re.compile(r"/home/[A-Za-z0-9._-]+")),
+        ("private key block", re.compile(r"BEGIN [A-Z0-9 ]*PRIVATE KEY")),
+        ("GitHub token", re.compile(r"\bgh[opsu]_[A-Za-z0-9]{20,}\b")),
+        ("OpenAI/Anthropic key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b")),
+    ]
+    for raw in extra_forbid or []:
+        patterns.append((f"forbidden pattern '{raw}'", re.compile(raw, re.IGNORECASE)))
+    for rel in files:
+        fp = paths.repo / rel
+        if not fp.is_file():
+            continue
+        text = fp.read_text(encoding="utf-8", errors="ignore")
+        for label, rx in patterns:
+            # Skip regex definitions inside this scanner and CI workflow itself.
+            if rel in ("bin/pstack-t3-sync", ".github/workflows/ci.yml") and not label.startswith("forbidden"):
+                continue
+            if rx.search(text):
+                report.errors.append(f"privacy: {label} matched in {rel}")
+    if not any(e.startswith("privacy:") for e in report.errors):
+        report.ok.append(f"privacy: clean across {len(files)} repo files")
+
+
+def run_doctor(paths: Paths, include_privacy: bool, extra_forbid: list[str] | None = None) -> int:
+    report = Report()
+
+    # 1. Canonical files
+    for fp in (paths.stub, paths.adapter, paths.models, paths.claude_hook, paths.cli_bin):
+        if not fp.is_file():
+            report.errors.append(f"canonical: missing {fp}")
+    if not report.errors:
+        report.ok.append(f"canonical: all 5 core files present in {paths.repo}")
+
+    # 2. Hook self-test (in-T3 and outside-T3)
+    if paths.claude_hook.is_file():
+        if not os.access(paths.claude_hook, os.X_OK):
+            report.errors.append(f"hook: not executable: {paths.claude_hook}")
+        else:
+            clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(paths.home)}
+            outside = subprocess.run(
+                [str(paths.claude_hook)], env=clean_env, capture_output=True, text=True, check=False
+            )
+            if outside.returncode != 0 or outside.stdout != "":
+                report.errors.append(
+                    f"hook: outside-T3 run emitted rc={outside.returncode}, stdout_bytes={len(outside.stdout)}"
+                )
+            else:
+                report.ok.append("hook: outside-T3 dry check emitted 0 bytes")
+
+            in_t3_env = dict(clean_env, T3CODE_THREAD_ID="doctor-probe")
+            inside = subprocess.run(
+                [str(paths.claude_hook)], env=in_t3_env, capture_output=True, text=True, check=False
+            )
+            if inside.returncode != 0:
+                report.errors.append(f"hook: in-T3 run failed rc={inside.returncode}: {inside.stderr.strip()}")
+            else:
+                try:
+                    parsed = json.loads(inside.stdout)
+                    hso = parsed["hookSpecificOutput"]
+                    assert hso["hookEventName"] == "SessionStart"
+                    assert hso["additionalContext"] == paths.stub.read_text(encoding="utf-8")
+                    report.ok.append(
+                        f"hook: in-T3 dry check emitted valid JSON ({len(hso['additionalContext'])} B stub)"
+                    )
+                except Exception as exc:
+                    report.errors.append(f"hook: invalid in-T3 JSON output: {exc}")
+
+    # 3. ~/.agents/skills integrity against .skill-lock.json
+    if not paths.skill_lock.is_file():
+        report.warnings.append(f"skills: lock file missing at {paths.skill_lock}")
+    elif not paths.agents_skills.is_dir():
+        report.errors.append(f"skills: directory missing at {paths.agents_skills}")
+    else:
+        lock_data = json.loads(paths.skill_lock.read_text(encoding="utf-8"))
+        locked = set((lock_data.get("skills") or {}).keys())
+        installed = {
+            p.name for p in paths.agents_skills.iterdir() if p.is_dir() and not p.name.startswith(".")
+        }
+        missing = sorted(locked - installed)
+        extra = sorted(installed - locked)
+        if missing:
+            report.errors.append(f"skills: missing locked skills in {paths.agents_skills}: {missing}")
+        if extra:
+            report.errors.append(f"skills: unexpected extra dirs in {paths.agents_skills}: {extra}")
+        broken_skill_md = [
+            name for name in sorted(locked & installed) if not (paths.agents_skills / name / "SKILL.md").is_file()
+        ]
+        if broken_skill_md:
+            report.errors.append(f"skills: missing SKILL.md in: {broken_skill_md}")
+        if not missing and not extra and not broken_skill_md:
+            report.ok.append(f"skills: {len(installed)} skills match {paths.skill_lock} exactly")
+
+    # 4. Models file sanity
+    active_models = paths.models_local if paths.models_local.is_file() else paths.models
+    if active_models.is_file():
+        m_text = active_models.read_text(encoding="utf-8")
+        if "# defaults: 3" not in m_text:
+            report.errors.append(f"models: missing '# defaults: 3' in {active_models}")
+        missing_roles = [r for r in REQUIRED_MODEL_ROLES if f"\n{r}:" not in f"\n{m_text}"]
+        if missing_roles:
+            report.errors.append(f"models: missing roles in {active_models}: {missing_roles}")
+        else:
+            report.ok.append(f"models: all {len(REQUIRED_MODEL_ROLES)} roles present in {active_models}")
+
+    # 5. Provider projections & zero broken links
+    targets = discover_providers(paths)
+    if not targets:
+        report.errors.append(f"providers: none discovered from {paths.t3_settings}")
+
+    for target in targets:
+        if target.driver == "claudeAgent":
+            settings_path = target.home_dir / "settings.json"
+            if not settings_path.is_file():
+                report.errors.append(f"{target.instance_id}: missing {settings_path}")
+            else:
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+                count = count_matching_claude_hooks(data, str(paths.claude_hook))
+                if count != 1:
+                    report.errors.append(
+                        f"{target.instance_id}: expected 1 SessionStart hook in {settings_path}, found {count}"
+                    )
+                else:
+                    report.ok.append(f"{target.instance_id}: SessionStart hook active in {settings_path}")
+
+            skills_dir = target.home_dir / "skills"
+            if skills_dir.is_dir():
+                broken = [p.name for p in skills_dir.iterdir() if p.is_symlink() and not p.exists()]
+                if broken:
+                    report.errors.append(f"{target.instance_id}: broken skill symlinks in {skills_dir}: {broken}")
+                if not target.is_default_home and paths.agents_skills.is_dir():
+                    expected = {
+                        p.name
+                        for p in paths.agents_skills.iterdir()
+                        if p.is_dir() and (p / "SKILL.md").is_file()
+                    }
+                    present = {p.name for p in skills_dir.iterdir() if p.exists()}
+                    missing_s = sorted(expected - present)
+                    if missing_s:
+                        report.errors.append(
+                            f"{target.instance_id}: missing {len(missing_s)} mirrored skills in {skills_dir}"
+                        )
+                    else:
+                        report.ok.append(f"{target.instance_id}: all {len(expected)} skills mirrored in {skills_dir}")
+            elif not target.is_default_home:
+                report.errors.append(f"{target.instance_id}: missing skills directory {skills_dir}")
+
+        elif target.driver == "codex":
+            agents_md = target.home_dir / "AGENTS.md"
+            if is_same_file_target(agents_md, paths.stub):
+                report.ok.append(f"{target.instance_id}: {agents_md} symlink valid")
+            elif agents_md.is_file() and MANAGED_START in agents_md.read_text(encoding="utf-8"):
+                report.ok.append(f"{target.instance_id}: managed block present in {agents_md}")
+            else:
+                report.errors.append(f"{target.instance_id}: {agents_md} missing pstack-t3 link or managed block")
+
+        elif target.driver == "opencode":
+            rule_link = target.home_dir / "rules" / "pstack-t3.md"
+            if not is_same_file_target(rule_link, paths.stub):
+                report.errors.append(f"{target.instance_id}: {rule_link} not linked to {paths.stub}")
+            else:
+                report.ok.append(f"{target.instance_id}: {rule_link} symlink valid")
+            oc_json = target.home_dir / "opencode.json"
+            if oc_json.is_file():
+                data = json.loads(oc_json.read_text(encoding="utf-8"))
+                instr = data.get("instructions") or []
+                if not any(isinstance(i, str) and ("rules/*.md" in i or "pstack-t3.md" in i) for i in instr):
+                    report.errors.append(f"{target.instance_id}: {oc_json} instructions does not load rules/*.md")
+                else:
+                    report.ok.append(f"{target.instance_id}: {oc_json} loads rules/*.md")
+
+        elif target.driver == "antigravity":
+            gemini_md = target.home_dir / "GEMINI.md"
+            if not is_same_file_target(gemini_md, paths.stub):
+                report.errors.append(f"{target.instance_id}: {gemini_md} not linked to {paths.stub}")
+            else:
+                report.ok.append(f"{target.instance_id}: {gemini_md} isolated symlink valid")
+            # Confirm standalone ~/.gemini/config/GEMINI.md is NOT polluted by us.
+            standalone_gemini_md = paths.home / ".gemini" / "config" / "GEMINI.md"
+            if is_same_file_target(standalone_gemini_md, paths.stub):
+                report.errors.append(f"antigravity: standalone {standalone_gemini_md} should not link to T3 stub")
+
+    # 6. Zero legacy Claude leftovers & zero old plugin cache references
+    legacy_paths = [
+        paths.home / ".claude" / "rules" / "pstack-t3.md",
+        paths.home / ".claude" / "rules" / "pstack-models.md",
+        paths.home / ".claude" / "skills" / "pstack-t3",
+        paths.home / ".claude" / "plugins" / "cache" / "cursor-plugins" / "pstack",
+    ]
+    found_legacy = [str(p) for p in legacy_paths if p.exists() or p.is_symlink()]
+    if found_legacy:
+        report.errors.append(f"legacy: old Claude pstack files/cache still exist: {found_legacy}")
+    else:
+        report.ok.append("legacy: zero old Claude pstack files or orphaned plugin cache")
+
+    for fp in (paths.stub, paths.adapter, paths.models, paths.claude_hook):
+        if fp.is_file() and "plugins/cache" in fp.read_text(encoding="utf-8"):
+            report.errors.append(f"legacy-ref: {fp} references plugins/cache")
+    if not any(e.startswith("legacy-ref:") for e in report.errors):
+        report.ok.append("legacy-ref: zero references to plugins/cache in canonical files")
+
+    if include_privacy:
+        check_privacy(paths, report, extra_forbid=extra_forbid)
+
+    for line in report.ok:
+        print(f"OK      {line}")
+    for line in report.warnings:
+        print(f"WARN    {line}")
+    for line in report.errors:
+        print(f"ERROR   {line}", file=sys.stderr)
+    print(f"\nSummary: {len(report.ok)} ok, {len(report.warnings)} warnings, {len(report.errors)} errors")
+    return 1 if report.errors else 0
+
+
+def run_uninstall(paths: Paths, dry_run: bool) -> int:
+    report = Report()
+    targets = discover_providers(paths)
+    hook_cmd = str(paths.claude_hook)
+
+    for target in targets:
+        if target.driver == "claudeAgent":
+            settings_path = target.home_dir / "settings.json"
+            if settings_path.is_file():
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+                if count_matching_claude_hooks(data, hook_cmd) > 0:
+                    hooks = data.get("hooks", {})
+                    cleaned = []
+                    for group in hooks.get("SessionStart", []):
+                        if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                            kept = [h for h in group["hooks"] if not (isinstance(h, dict) and h.get("command") == hook_cmd)]
+                            if kept:
+                                g = dict(group)
+                                g["hooks"] = kept
+                                cleaned.append(g)
+                        else:
+                            cleaned.append(group)
+                    if cleaned:
+                        hooks["SessionStart"] = cleaned
+                    else:
+                        hooks.pop("SessionStart", None)
+                    if not hooks:
+                        data.pop("hooks", None)
+                    if not dry_run:
+                        atomic_write_text(settings_path, json.dumps(data, indent=2) + "\n", default_mode=0o600)
+                    report.changes.append(f"{target.instance_id}: removed SessionStart hook from {settings_path}")
+            if not target.is_default_home:
+                skills_dir = target.home_dir / "skills"
+                if skills_dir.is_dir():
+                    removed = 0
+                    for entry in skills_dir.iterdir():
+                        if entry.is_symlink() and str(paths.agents_skills) in os.readlink(entry):
+                            if not dry_run:
+                                entry.unlink()
+                            removed += 1
+                    if removed:
+                        report.changes.append(f"{target.instance_id}: removed {removed} mirrored skill symlinks")
+
+        elif target.driver == "codex":
+            agents_md = target.home_dir / "AGENTS.md"
+            if is_same_file_target(agents_md, paths.stub):
+                if not dry_run:
+                    agents_md.unlink()
+                    agents_md.touch()
+                report.changes.append(f"{target.instance_id}: removed symlink {agents_md}")
+            elif agents_md.is_file():
+                existing = agents_md.read_text(encoding="utf-8")
+                pattern = re.compile(
+                    r"\n*" + re.escape(MANAGED_START) + r".*?" + re.escape(MANAGED_END) + r"\n?",
+                    re.DOTALL,
+                )
+                updated = pattern.sub("\n", existing).strip()
+                if updated != existing.strip():
+                    if not dry_run:
+                        atomic_write_text(agents_md, (updated + "\n") if updated else "")
+                    report.changes.append(f"{target.instance_id}: removed managed block from {agents_md}")
+
+        elif target.driver == "opencode":
+            rule_link = target.home_dir / "rules" / "pstack-t3.md"
+            if is_same_file_target(rule_link, paths.stub):
+                if not dry_run:
+                    rule_link.unlink()
+                report.changes.append(f"{target.instance_id}: removed symlink {rule_link}")
+
+        elif target.driver == "antigravity":
+            gemini_md = target.home_dir / "GEMINI.md"
+            if is_same_file_target(gemini_md, paths.stub):
+                if not dry_run:
+                    gemini_md.unlink()
+                report.changes.append(f"{target.instance_id}: removed symlink {gemini_md}")
+
+    if is_same_file_target(paths.local_bin_link, paths.cli_bin):
+        if not dry_run:
+            paths.local_bin_link.unlink()
+        report.changes.append(f"cli: removed symlink {paths.local_bin_link}")
+
+    prefix = "[dry-run] " if dry_run else ""
+    for line in report.changes:
+        print(f"{prefix}REMOVED {line}")
+    if not report.changes:
+        print(f"{prefix}Nothing to remove.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="pstack-t3-sync",
+        description="Sync and verify pstack T3 Code overrides across enabled T3 Code providers.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_sync = sub.add_parser("sync", help="Idempotently project pstack-t3 rules, hooks, and skill links.")
+    p_sync.add_argument("--dry-run", action="store_true", help="Print planned changes without writing.")
+    p_sync.add_argument(
+        "--fix-opencode-config",
+        action="store_true",
+        help="Add rules/*.md glob to ~/.config/opencode/opencode.json if missing.",
+    )
+
+    p_doc = sub.add_parser("doctor", help="Verify zero drift, hook gating, skill lock integrity, and cleanup.")
+    p_doc.add_argument("--check-privacy", action="store_true", help="Also scan repo files for local paths/secrets.")
+    p_doc.add_argument(
+        "--forbid",
+        action="append",
+        default=[],
+        help="Extra case-insensitive regex forbidden during --check-privacy (repeatable).",
+    )
+
+    sub.add_parser("status", help="Show discovered enabled T3 Code provider instances.")
+
+    p_un = sub.add_parser("uninstall", help="Remove managed hooks, symlinks, and blocks cleanly.")
+    p_un.add_argument("--dry-run", action="store_true", help="Print planned removals without writing.")
+
+    args = parser.parse_args()
+    paths = Paths.resolve()
+
+    if args.cmd == "sync":
+        return run_sync(paths, dry_run=args.dry_run, fix_opencode_config=args.fix_opencode_config)
+    if args.cmd == "doctor":
+        return run_doctor(paths, include_privacy=args.check_privacy, extra_forbid=args.forbid)
+    if args.cmd == "status":
+        targets = discover_providers(paths)
+        print(f"Canonical repo: {paths.repo}")
+        print(f"T3 settings:    {paths.t3_settings}")
+        print(f"Enabled targets ({len(targets)}):")
+        for t in targets:
+            print(f"  - {t.instance_id:16s} driver={t.driver:12s} home={t.home_dir}")
+        return 0
+    if args.cmd == "uninstall":
+        return run_uninstall(paths, dry_run=args.dry_run)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
